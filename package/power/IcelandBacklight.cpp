@@ -127,6 +127,8 @@ volatile uint32_t gWaking = 0;
 volatile uint32_t gWakeFrames = 0;
 volatile uint64_t gWakeAt = 0;
 volatile uint32_t gCurrentLevel = kDefaultLevel;
+// Atomic (sequence, milli-lux), UINT32_MAX marks an invalid sample.
+uint64_t gAmbient = 0;
 
 IOTimerEventSource *volatile gPowerTimer = nullptr;
 IOTimerEventSource *volatile gWakeTimer = nullptr;
@@ -689,6 +691,12 @@ public:
             setProperty("dpu-dfps-res", res[0] ? res : "off");
             return rc == 0 ? kIOReturnSuccess : kIOReturnError;
         }
+        if (dict->getObject("OPDReadALS")) {
+            const uint64_t sample = __atomic_load_n(&gAmbient, __ATOMIC_ACQUIRE);
+            if (!sample || uint32_t(sample) == UINT32_MAX) return kIOReturnNotReady;
+            setProperty("OPDAmbientSample", sample, 64);
+            return kIOReturnSuccess;
+        }
         uint32_t goal = __atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE);
         uint32_t ms = 0;
         if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
@@ -805,6 +813,16 @@ extern "C" void iceland_backlight_display_power(bool on) {
     } else {
         (void)applyHardwareLevel(__atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE), true);
     }
+}
+
+// Single writer in the ADSP worker. No allocation or display writes in the GLINK callback.
+extern "C" void iceland_als_sample(uint32_t milliLux) {
+    const uint64_t old = __atomic_load_n(&gAmbient, __ATOMIC_RELAXED);
+    __atomic_store_n(&gAmbient, (((old >> 32) + 1ULL) << 32) | milliLux, __ATOMIC_RELEASE);
+}
+
+extern "C" void iceland_als_invalidate(void) {
+    __atomic_fetch_or(&gAmbient, uint64_t(UINT32_MAX), __ATOMIC_RELEASE);
 }
 
 extern "C" void iceland_backlight_probe(void) {

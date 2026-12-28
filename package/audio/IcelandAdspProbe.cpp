@@ -15,6 +15,8 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 
+#include "IcelandSscDiscovery.h"
+
 extern "C" {
 #include "QcomGlink.h"
 #include "QcomMdt.h"
@@ -83,6 +85,7 @@ QcomSmp2p gP2p;
 int gStopEntry = -1;
 QcomQmp gQmp;
 QcomGlink gGlink;
+IcelandSscDiscovery gSsc = {};
 bool gGlinkStarted = false;
 QcomRscLayout gLayout;
 uint32_t gRscIrqBits = 0;
@@ -968,6 +971,10 @@ extern "C" void iceland_adsp_start(unsigned mode) {
     IOLog("iceland-adsp: spawning worker mode=%u\n", mode);
     if (!gClientLock) gClientLock = IOLockAlloc();
     if (!gRpmhLock) gRpmhLock = IOLockAlloc();
+    if (mode == 3u && gClientLock) {
+        gSsc.light = true;
+        gSsc.start();
+    }
     thread_t th = nullptr;
     kern_return_t kr = kernel_thread_start(adspWorker, reinterpret_cast<void *>(static_cast<uintptr_t>(mode)), &th);
     if (kr == KERN_SUCCESS) thread_deallocate(th);

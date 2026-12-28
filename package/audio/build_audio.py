@@ -28,6 +28,7 @@ def build_audio_objects(
         (sheng_pkg / 'GeniI2c.c', 'GeniI2c.o'),
         (sheng_pkg / 'QcomSmem.c', 'QcomSmem.o'),
         (sheng_pkg / 'QcomGlink.c', 'QcomGlink.o'),
+        (sheng_pkg / 'QcomQrtr.c', 'QcomQrtr.o'),
         (sheng_pkg / 'QcomSmp2p.c', 'QcomSmp2p.o'),
         (sheng_pkg / 'QcomQmp.c', 'QcomQmp.o'),
         (sheng_pkg / 'QcomRpmh.c', 'QcomRpmh.o'),
