@@ -220,6 +220,7 @@ inputs = ["SM8850P ADSP (remoteproc-adsp@03000000, SMEM 0x81d00000, IPCC 0x01106
 configuration = ["IcelandAdspFirmware.c + IcelandAdspProbe.cpp + IcelandAudioProbe.cpp (PRIMARY_TDM_RX_0 12.288 MHz 8x32b, 2-stage 95 Hz HPF + 150 Hz bass EQ) + IcelandTfa98xx.c (6x TFA9866 init + 4-step DAPM) + ShengAudioService.cpp."]
 procedure = ["Real-device full-6subsys-v15 unattended boot on OPD2513 (adsp=2, audio=3), followed by 6-speaker PRIMARY_TDM_RX_0 and TFA9866 DAPM playback bring-up."]
 findings = [
+  "2026-12-28: PR #14 adds an optional adsp=3 SSC ambient-light client using UniXNU-sheng QRTR/GLINK. Host ASan/UBSan tests passed discovery, subscription, packet validation, 50000 synthetic mutations and service/link-loss invalidation. QcomQrtr and IcelandAdspProbe compiled as arm64e objects. Real macOS light samples remain to be verified.",
   "2026-12-02: Real-silicon verified on OPD2513 (full-6subsys-v15): ADSP SMEM/CMDDB/GLINK ready (smem_part=0, items=0x10c, rsc_drv=0x00040300, GLINK tx=0x19d060(16384)); ShengAudio IOKit service published (postRc=0, 48kHz stereo HAL ready); all 6 real NXP TFA9866 speaker amps ACKed and identified (mask=0x3f, revs=9866x6); coreaudiod running cleanly.",
   "2026-12-05: Added BSD VFS ADSP firmware loader (IcelandAdspFirmware.c), full 6-speaker PRIMARY_TDM_RX_0 (12.288 MHz 8x32b) AudioReach routing, TFA9866 factory init + 4-step DAPM sequence, and 2-stage speaker protection/EQ filter (95 Hz Butterworth HPF + 150 Hz bass warmth EQ).",
 ]
@@ -242,6 +243,7 @@ inputs = ["PSCI 1.0 SYSTEM_OFF / SYSTEM_RESET (0x84000009), ARM SCMI PDP0/PDP1 (
 configuration = ["package/power/build_power.py compiling IcelandPlatformPower.cpp, IcelandCpuFreqProbe.cpp, IcelandBatteryProbe.cpp, IcelandButtonsProbe.cpp, IcelandWcnPower.cpp, IcelandBacklight.cpp, and IcelandSuperVooc.cpp."]
 procedure = ["Build power subsystem objects into libNativeLegacyDisplay.late.a and verify PSCI reset, SCMI cpufreq, SOCCP BATTMGR telemetry, SPMI buttons, and safe SC8547D probe (charge-pump off)."]
 findings = [
+  "2026-12-28: PR #14 exposes validated ambient-light samples through IcelandBacklight and adds opt-in brightness diagnostics. On the earlier plus32 device build, the native panel brightness interface returned canChange=1 and getStatus=0, and CoreBrightness reported ALS support. The last device sample was unavailable; native automatic adjustment needs hardware verification. IcelandBacklight and both user-space diagnostic tools compiled.",
   "2026-12-01: Live test proved Gunyah HW WDT routes to Qualcomm 900E on OnePlus XBL; PSCI SYSTEM_RESET (0x84000009) reliably returns to Android _b.",
   "2026-12-06: Implemented full SM8850P power suite: native SOCCP PMIC GLINK BATTMGR (zero timeouts, fixed prop table) publishing AppleSmartBattery + BatteryData (100% health, mAh units) + SOCCP 0x300 USB-PD 9V/27W + 5A FCC; SCMI PDP0/PDP1 cpufreq with TSENS thermal guard, 45s boot boost, and adaptive idle OPP; SPMI observer hardware buttons; shared WCN 6-rail RPMh power sequencer; dual KTZ8869 AppleARMBacklight; and SuperVOOC Phase B1/B1.5/B1.6 read-only SC8547D ADC + WCD939x DPDM + VOOC PHY handshake probe (charge-pump switching disabled for safety).",
   "Keyboard display brightness steps use the existing backlight request timer. The UART worker never accesses the KTZ8869 bus directly.",
@@ -268,6 +270,7 @@ inputs = ["Upstream macos-27.3-26C5035r profile (Mac17,11 / k114cap), bootimg v4
 configuration = ["board.toml [payload], [payload.adt], [payload.runtime]; 9 board patches in patches/xnu-12377/series; SoftwareAES + AppleKeyStoreState PAC bindings; Linux cross-compile arm64e + pure-Go blacktop/ipsw AEA decryption."]
 procedure = ["./unixnu build kernel --out <out-dir> && build prelinked MH_FILESET boot.img"]
 findings = [
+  "2026-12-28: PR #14 registers iceland-panel.patch in the XNU 12377 series to select physical panel brightness for corebrightnessd when backlight=1. The patch applies to the pinned XNU source and produces the same source as the previous plus32 device-tested patch. The extracted PR has not completed a full system build or device boot.",
   "2026-12-01: Built 136 MiB full prelinked MH_FILESET kernel.macho on WSL2 Linux with zero unresolved symbols; decrypted all IPSW DMGs with 100% SHA-256 match and generated verified data.dbr (UUID 0D5A03BA-A045-4978-B6C0-F38FEBD8EC96).",
   "2026-12-04: Completed 9-patch xnu-12377 series covering UFS/PAC/PSCI, 4K 39-bit VA, early panic diagnostics, Darwin 26 lockdown sysctl, block descriptor PAC, arm64e PTMF workloop, UFS partition reads, Wi-Fi association events, and Normal-NC Wi-Fi DMA; prelinked KeyStoreProbe and SoftwareAesProbe against 26C5035r.",
 ]
