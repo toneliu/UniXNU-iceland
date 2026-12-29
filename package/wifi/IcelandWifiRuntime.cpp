@@ -265,7 +265,7 @@ int pFwGet(const char *path, const uint8_t **data, size_t *size) {
 }
 
 volatile uint32_t gScanDoneEvents = 0u;
-void onScanDone() {
+void onScanDone(int) {
     __atomic_fetch_add(&gScanDoneEvents, 1u, __ATOMIC_RELEASE);
 }
 
@@ -423,7 +423,7 @@ void wifiWorker(void *arg, wait_result_t) {
         pNowNs, pBootNs, pBusyDelayUs, _disable_preemption, _enable_preemption
     };
     static const struct nw_wifi_events ev = {
-        onScanDone, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+        onScanDone, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
     };
     nw_wifi_set_platform(&plat);
     nw_wifi_set_events(&ev);

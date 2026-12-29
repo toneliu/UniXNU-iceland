@@ -997,3 +997,57 @@ void native_legacy_display_late_probe(void) {
     native_legacy_display_checkpoint();
 }
 }
+
+// ---------------------------------------------------------------------------
+// Link-time neutral defaults for optional board hooks (OPD2513 / iceland).
+//
+// The UniXNU core drivers (ArmCpu, AppleKeyStoreState, RamBlock, Adreno740,
+// GopFramebuffer/NativeGOPPresenter) and the XNU OSKext PGO helper reference
+// these symbols as weak_import optionals: sheng boards provide real definitions
+// through their XNU patch series and packages (sheng-psci-idle.patch,
+// sheng-edge-prime-cpu.patch, KeyStoreProbe.cpp, ShengUfs). iceland applies
+// none of them, and the static kernel link refuses unresolved weak imports, so
+// define each hook here with its "feature absent" neutral value:
+//   - data hooks read as 0 (sleeping / panel / external-display state, idle stats)
+//   - function hooks return the disabled answer (-1 disables the AKS modes,
+//     false = no active GPU render, readv falls back to native_ufs_store_read)
+//   - the GPU presenter bind/delivered notifications are no-ops because the
+//     iceland NativeLegacyDisplay keeps its own gpuRequest/gpuRetired state and
+//     completes through native_legacy_gpu_complete
+//   - the two LLVM profile helpers (used only by OSKext kext PGO extraction)
+//     report an empty profile
+// NativeLegacyDisplay.cpp is recompiled through build-iceland-legacy-display.py
+// with this file, so these definitions stay in libNativeLegacyDisplay.late.a.
+// ---------------------------------------------------------------------------
+extern "C" {
+volatile uint32_t native_legacy_panel_off = 0;
+volatile uint32_t native_external_display_active = 0;
+volatile uint32_t sheng_system_sleeping = 0;
+volatile uint64_t armcpu_psci_idle_entries[8] = {};
+volatile uint32_t armcpu_psci_idle_fails[8] = {};
+volatile uint32_t armcpu_sleep_psci_entries = 0;
+volatile uint32_t armcpu_sleep_psci_depth = 0;
+boolean_t (*arm64_platform_idle_enter_hook)(cpu_id_t, boolean_t, boolean_t (*)(void)) = nullptr;
+void (*arm64_platform_idle_resume_hook)(cpu_id_t) = nullptr;
+bool sheng_sched_has_active_gpu_render(void) { return false; }
+void sheng_sched_note_gpu_client_thread(void) {}
+void armcpu_psci_idle_hold(uint32_t, bool) {}
+int native_aks_per_user_not_found(void) { return -1; }
+int native_aks_soft_screen_lock(void) { return -1; }
+void native_aks_call_detail(uint32_t, uint32_t, uint64_t, int32_t) {}
+void native_legacy_gpu_bind(void *, IOService *) {}
+__attribute__((visibility("hidden"))) void native_legacy_gpu_delivered(void *) {}
+// Same layout as drivers/RamBlock/NativeRamBlock.cpp:struct NativeUfsStoreRun.
+struct IcelandUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+int native_ufs_store_read(uint64_t, uint32_t, void *);
+int native_ufs_store_readv(const IcelandUfsStoreRun *runs, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i)
+        if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
+    return 1;
+}
+uint64_t __llvm_profile_get_size_for_buffer_internal(const char *, const char *, const char *, const char *,
+                                                     const char *, const char *, const char *, const char *,
+                                                     const char *, const char *, const char *, const char *) { return 0; }
+int __llvm_profile_write_buffer_internal(char *, const char *, const char *, const char *, const char *,
+                                         const char *, const char *, const char *, const char *) { return 0; }
+}

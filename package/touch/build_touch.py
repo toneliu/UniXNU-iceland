@@ -119,11 +119,23 @@ def build_touch_objects(
     macos_sdk = Path(macos_sdk_env) if macos_sdk_env else (Path.home() / 'droidvm-build/macos/toolchains/sdks/MacOSX26.1.sdk')
     macos_sdk_kernel_hdr = macos_sdk / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
     gfx_hdr = macos_sdk_kernel_hdr / 'IOKit/graphics/IOGraphicsTypes.h'
-    if gfx_hdr.is_file():
+    bundled_gfx = touch_dir / 'IOGraphicsTypes.h'
+    if gfx_hdr.is_file() or bundled_gfx.is_file():
         gfx_dst = hid_inc / 'IOKit/graphics'
         gfx_dst.mkdir(parents=True, exist_ok=True)
+        src_gfx = gfx_hdr if gfx_hdr.is_file() else bundled_gfx
         if not (gfx_dst / 'IOGraphicsTypes.h').exists():
-            shutil.copyfile(gfx_hdr, gfx_dst / 'IOGraphicsTypes.h')
+            shutil.copyfile(src_gfx, gfx_dst / 'IOGraphicsTypes.h')
+    # Offline headers not shipped by xnu installhdrs / this IOHIDFamily checkout:
+    # IOKit/hid/IOHIDEvent*.h (from Apple's IOHIDFamily-1787.140.2 source tag) and
+    # minimal kernel-side HIDDriverKit/*.h include placeholders (kernel classes use
+    # IOKit/hid/*.h layouts, not DriverKit's OSObject-derived proxy classes).
+    bundled_hid = touch_dir / 'bundled-hid-headers'
+    if bundled_hid.is_dir():
+        for h in sorted(bundled_hid.rglob('*.h')):
+            target_h = hid_inc / h.relative_to(bundled_hid)
+            target_h.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(h, target_h)
 
     sdk_kernel_hdr = macos_sdk_kernel_hdr if macos_sdk_kernel_hdr.is_dir() else (tree / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A/Headers')
     sdk_usr_hdr = tree / '.cache/fakeroot/usr/include'
