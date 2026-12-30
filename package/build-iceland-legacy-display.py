@@ -31,7 +31,16 @@ def run(cmd, **kw):
     res = subprocess.run([str(x) for x in cmd], text=True,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
     if res.returncode != 0:
-        raise SystemExit(f'Command failed ({res.returncode}): {cmd}\n{res.stdout[-5000:]}')
+        full = f'Command failed ({res.returncode}): {cmd}\n{res.stdout}'
+        dump = Path(kw.get('cwd', Path.cwd())) / 'native-legacy-display-last-error.log'
+        try:
+            dump.write_text(full)
+        except OSError:
+            pass
+        preview = res.stdout if len(res.stdout) <= 9000 else (
+            res.stdout[:5000] + '\n...[middle truncated; full text in native-legacy-display-last-error.log]...\n' + res.stdout[-3500:]
+        )
+        raise SystemExit(f'Command failed ({res.returncode}): {cmd}\n{preview}')
     return res.stdout
 
 
@@ -201,13 +210,29 @@ def main():
             elif tok == '-target':
                 triple = rec['arguments'][idx + 1]
         elif tok.startswith('--target='):
-            asm_base.append(tok)
-            triple = tok.split('=', 1)[1]
+            if not triple:
+                asm_base.append(tok)
+                triple = tok.split('=', 1)[1]
+
+    # Normalize all target/version flags to one explicit triple for clang-24 compatibility.
+    compile_target = triple or 'arm64e-apple-ios27.0'
+
+    def _skip_targetish(val, argv, i):
+        if val.startswith('--target=') or val.startswith('-mios-version-min=') \
+                or val.startswith('-miphoneos-version-min=') or val.startswith('-mmacosx-version-min='):
+            return True, i
+        if val == '-target' and i + 1 < len(argv):
+            return True, i + 1
+        return False, i
 
     def compile_c(src: Path, dst: Path, extra=()):
         cmd, argv, i = [], c_rec['arguments'], 0
         while i < len(argv):
             val = argv[i]
+            skip, ni = _skip_targetish(val, argv, i)
+            if skip:
+                i = ni + 1
+                continue
             if val == c_rec['file']:
                 cmd.append(str(src))
             elif val == '-o':
@@ -222,7 +247,7 @@ def main():
             elif not val.startswith('-W'):
                 cmd.append(val)
             i += 1
-        cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+        cmd += ['--target=' + compile_target, '-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                 '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global',
                 '-I', str(tree / '.cache/xnu-work/osfmk'), *extra]
         run(cmd, cwd=c_rec['directory'])
@@ -231,6 +256,10 @@ def main():
         cmd, argv, i = [], rec['arguments'], 0
         while i < len(argv):
             val = argv[i]
+            skip, ni = _skip_targetish(val, argv, i)
+            if skip:
+                i = ni + 1
+                continue
             if val == rec['file']:
                 cmd.append(str(src))
             elif val == '-o':
@@ -245,7 +274,7 @@ def main():
             elif not val.startswith('-W'):
                 cmd.append(val)
             i += 1
-        cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
+        cmd += ['--target=' + compile_target, '-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
                 '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
                 '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global',
                 '-I', str(tree / '.cache/xnu-work/osfmk'), *extra]

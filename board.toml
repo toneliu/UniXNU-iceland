@@ -30,12 +30,17 @@ include = [
   "ArmSmmu4K",
   "AdrenoFirmware",
   "AdrenoPM4",
+  # Phase 7: the Adreno 740/840 kernel driver sources and the NativeMetal userspace driver sources must be
+  # linked into out/<device>/tree/drivers/, where build-native-metal-plugin.py and the Adreno ABI check read them.
+  "Adreno740",
+  "NativeMetal",
 ]
 
 [kernel]
 defconfig = "iceland_macos_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8850.config", "os:configs/macos.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
+embedded_components = { Adreno740 = "build-iceland-adreno840.py" }
 archives = [
   "build-corecrypto-14.py",
   "build-corecrypto-14.py --namespace",

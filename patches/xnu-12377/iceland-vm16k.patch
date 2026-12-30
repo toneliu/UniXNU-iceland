@@ -142,7 +142,7 @@ and mzakamin-hub/UniXNU-iceland@b30c798 (commpage text alignment).
  				size_t partial_size = MIN(size - i, (1U << blob->csb_hash_firstlevel_pageshift));
  
  				hashtype->cs_init(&partialctx);
--				cs_text_fixup_hash(pager != NULL ? vnode_pager_lookup_vnode(pager) : NULL),
+-				cs_text_fixup_hash(pager != NULL ? vnode_pager_lookup_vnode(pager) : NULL,
 +				cs_text_fixup_hash(vp != NULL ? vp : (pager != NULL ? vnode_pager_lookup_vnode(pager) : NULL),
  				    page_offset + i, partial_data, partial_size, hashtype, &partialctx);
  				hashtype->cs_final(partial_digest, &partialctx);
@@ -151,7 +151,7 @@ and mzakamin-hub/UniXNU-iceland@b30c798 (commpage text alignment).
  				i += partial_size;
  			}
  		} else {
--			cs_text_fixup_hash(pager != NULL ? vnode_pager_lookup_vnode(pager) : NULL),
+-			cs_text_fixup_hash(pager != NULL ? vnode_pager_lookup_vnode(pager) : NULL,
 +			cs_text_fixup_hash(vp != NULL ? vp : (pager != NULL ? vnode_pager_lookup_vnode(pager) : NULL),
  			    page_offset, data, size, hashtype, &mdctx);
  		}
