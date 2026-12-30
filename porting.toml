@@ -243,6 +243,7 @@ inputs = ["PSCI 1.0 SYSTEM_OFF / SYSTEM_RESET (0x84000009), ARM SCMI PDP0/PDP1 (
 configuration = ["package/power/build_power.py compiling IcelandPlatformPower.cpp, IcelandCpuFreqProbe.cpp, IcelandBatteryProbe.cpp, IcelandButtonsProbe.cpp, IcelandWcnPower.cpp, IcelandBacklight.cpp, and IcelandSuperVooc.cpp."]
 procedure = ["Build power subsystem objects into libNativeLegacyDisplay.late.a and verify PSCI reset, SCMI cpufreq, SOCCP BATTMGR telemetry, SPMI buttons, and safe SC8547D probe (charge-pump off)."]
 findings = [
+  "2026-12-30: Calibrated AppleARMBacklight against the OPD2513 KTZ8869 luminance curve. Hardware level 1758 reports 166.685 nits; a 500-nit request selects level 2960 and reports 500.273 nits, matching the published 17-sample marketing table. Host curve, inverse, clamp, and monotonicity tests pass.",
   "2026-12-28: PR #14 exposes validated ambient-light samples through IcelandBacklight and adds opt-in brightness diagnostics. On the earlier plus32 device build, the native panel brightness interface returned canChange=1 and getStatus=0, and CoreBrightness reported ALS support. The last device sample was unavailable; native automatic adjustment needs hardware verification. IcelandBacklight and both user-space diagnostic tools compiled.",
   "2026-12-01: Live test proved Gunyah HW WDT routes to Qualcomm 900E on OnePlus XBL; PSCI SYSTEM_RESET (0x84000009) reliably returns to Android _b.",
   "2026-12-06: Implemented full SM8850P power suite: native SOCCP PMIC GLINK BATTMGR (zero timeouts, fixed prop table) publishing AppleSmartBattery + BatteryData (100% health, mAh units) + SOCCP 0x300 USB-PD 9V/27W + 5A FCC; SCMI PDP0/PDP1 cpufreq with TSENS thermal guard, 45s boot boost, and adaptive idle OPP; SPMI observer hardware buttons; shared WCN 6-rail RPMh power sequencer; dual KTZ8869 AppleARMBacklight; and SuperVOOC Phase B1/B1.5/B1.6 read-only SC8547D ADC + WCD939x DPDM + VOOC PHY handshake probe (charge-pump switching disabled for safety).",
@@ -258,7 +259,9 @@ evidence = [
   { kind = "source", reference = "package/power/IcelandSuperVooc.cpp", result = "Dual SC8547D I2C telemetry + WCD939x DPDM switch probe + safe VOOC PHY handshake probe (CP off)." },
   { kind = "source", reference = "package/power/IcelandButtonsProbe.cpp", result = "Read-only SPMI observer power/volume button driver feeding NativeHidInput." },
   { kind = "source", reference = "package/power/IcelandWcnPower.cpp", result = "Shared WCN786x 6-rail RPMh VRM sequencer and pmh0104 GPIO5 Bluetooth enable." },
-  { kind = "source", reference = "package/power/IcelandBacklight.cpp", result = "Dual KTZ8869 QUP3 SE1/SE2 I2C AppleARMBacklight driver." },
+  { kind = "source", reference = "package/power/IcelandBacklight.cpp", result = "Dual KTZ8869 QUP3 SE1/SE2 I2C AppleARMBacklight driver publishing calibrated luminance and translating brightness-nits through the panel curve." },
+  { kind = "source", reference = "package/power/IcelandBacklightCurve.h", result = "OPD2513 KTZ8869 hardware-level to luminance curve, inverse mapping, and 17-sample marketing table." },
+  { kind = "source", reference = "package/power/tests/test_backlight_curve.py", result = "Host regression test for calibration anchors, round trips, limits, monotonicity, and marketing samples." },
 ]
 
 [[area]]
