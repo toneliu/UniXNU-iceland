@@ -39,6 +39,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "IcelandBacklightCurve.h"
+
 extern "C" {
 #include "LidClamshell.h"
 extern kmod_info_t g_kernel_kmod_info;
@@ -82,11 +84,11 @@ constexpr uint8_t  kRegBlEnable     = 0x01u;
 constexpr uint8_t  kRegBrtLsb       = 0x04u;
 constexpr uint8_t  kRegBrtMsb       = 0x05u;
 
-constexpr uint32_t kMaxLevel        = 3542u; // Stock manual ceiling (12-bit KTZ8869)
+constexpr uint32_t kMaxLevel        = IcelandBacklightCurve::kMaxLevel;
 constexpr uint32_t kDefaultLevel    = 1417u;
-constexpr uint32_t kMinNits         = 2u;
-constexpr uint32_t kMidNits         = 180u;
-constexpr uint32_t kMaxNits         = 600u;
+constexpr uint32_t kMinNits         = IcelandBacklightCurve::kMinNits;
+constexpr uint32_t kMidNits         = IcelandBacklightCurve::kMidNits;
+constexpr uint32_t kMaxNits         = IcelandBacklightCurve::kMaxNits;
 constexpr uint32_t kStepMs          = 16u;
 
 struct I2cBus {
@@ -417,7 +419,7 @@ class IcelandBacklight : public IOService {
         OSNumber *nCur = OSNumber::withNumber(val, 32);
         OSNumber *mMin = OSNumber::withNumber(kMinNits * 1000ULL, 32);
         OSNumber *mMax = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
-        OSNumber *mCur = OSNumber::withNumber((uint64_t)val * kMaxNits * 1000ULL / kMaxLevel, 32);
+        OSNumber *mCur = OSNumber::withNumber(IcelandBacklightCurve::levelToMilliNits(val), 32);
         if (brt && mn && params && nMin && nMax && nCur && mMin && mMax && mCur) {
             brt->setObject("min", nMin); brt->setObject("max", nMax); brt->setObject("value", nCur);
             mn->setObject("min", mMin); mn->setObject("max", mMax); mn->setObject("value", mCur);
@@ -431,9 +433,14 @@ class IcelandBacklight : public IOService {
     }
 
     void publishCalibration() {
-        const int32_t table[3] = { (int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16), (int32_t)(kMaxNits << 16) };
+        int32_t table[IcelandBacklightCurve::kMarketingSampleCount] = {};
+        for (uint32_t i = 0; i < IcelandBacklightCurve::kMarketingSampleCount; ++i) {
+            const uint64_t milli = IcelandBacklightCurve::marketingSampleMilliNits(i);
+            table[i] = (int32_t)((milli << 16) / 1000u);
+        }
         if (OSData *d = OSData::withBytes(table, sizeof(table))) { setProperty("backlight-marketing-table", d); d->release(); }
-        if (OSData *d = OSData::withBytes(&table[2], sizeof(table[2]))) { setProperty("LmaxProduct", d); d->release(); }
+        if (OSData *d = OSData::withBytes(&table[IcelandBacklightCurve::kMarketingSampleCount - 1u],
+                                         sizeof(table[0]))) { setProperty("LmaxProduct", d); d->release(); }
         if (OSNumber *n = OSNumber::withNumber(kMinNits, 32)) { setProperty("LminProduct", n); n->release(); }
         if (OSNumber *n = OSNumber::withNumber(kMidNits, 32)) { setProperty("LmidProduct", n); n->release(); }
         OSDictionary *cal = OSDictionary::withCapacity(6);
@@ -704,9 +711,9 @@ public:
             if (fixed <= 0) {
                 goal = 0;
             } else {
-                uint64_t scale = (uint64_t)kMaxNits << 16;
-                uint64_t sc = ((uint64_t)fixed * kMaxLevel + scale / 2ULL) / scale;
-                goal = sc < 1 ? 1u : (sc > kMaxLevel ? kMaxLevel : (uint32_t)sc);
+                const uint32_t targetMilli =
+                    (uint32_t)(((uint64_t)(uint32_t)fixed * 1000u + (1u << 15)) >> 16);
+                goal = IcelandBacklightCurve::milliNitsToLevel(targetMilli);
             }
         } else if (OSNumber *brt = OSDynamicCast(OSNumber, dict->getObject("brightness"))) {
             int32_t v = (int32_t)brt->unsigned32BitValue();
