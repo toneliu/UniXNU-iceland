@@ -66,6 +66,7 @@ volatile uint64_t native_adreno_fence_phys = 0;
 }
 
 #include "IcelandA840HwInit.h"
+#include "IcelandGpuRecover.h"
 #include "NativeAdrenoGmuContext.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeAdrenoCpInit.h"
@@ -77,6 +78,7 @@ volatile uint64_t native_adreno_fence_phys = 0;
 
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdrenoRing *, const NativeAdrenoRingClock *,
     const NativeAdrenoTimer *, const NativeAdrenoAbiDeviceInfo *, uint32_t, uint32_t);
+extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart, void *cookie);
 extern "C" IOService *native_adreno_published_service();
 extern "C" uint32_t native_adreno_publish_stats(uint32_t *closed);
 extern "C" {
@@ -888,11 +890,20 @@ static volatile uint64_t gGpuInputBoostUntil = 0;
 static volatile uint32_t gGpuSleepLocked = 0;
 static volatile uint32_t gGpuSleepParked = 0;
 static volatile uint32_t gGpuDcvsReady = 0;
+static volatile uint32_t gRecoverQuiesced = 0;
+static volatile uint32_t gRecoverInHfi = 0;
 static bool gpuDcvsVoteRaw(uint32_t level, uint32_t bw) {
+    if (__atomic_load_n(&gRecoverQuiesced, __ATOMIC_ACQUIRE)) return false;
+    __atomic_store_n(&gRecoverInHfi, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gRecoverQuiesced, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&gRecoverInHfi, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
     if (bw > 11u) bw = 11u;
     uint32_t vote[3] = {1, level, bw};
     bool ok = exchange(4, IHF_MSG_GX_BW_PERF_VOTE, vote, 3);
     if (ok) __atomic_store_n(&gGpuLiveBwLvl, bw, __ATOMIC_RELEASE);
+    __atomic_store_n(&gRecoverInHfi, 0u, __ATOMIC_RELEASE);
     return ok;
 }
 static bool gpuDcvsVote(uint32_t level, uint32_t minBw = 3u) {
@@ -1055,6 +1066,10 @@ static void gpuDcvsThread(void *, wait_result_t) {
         (void)assert_wait_deadline(event_t(&gDcvsWait), THREAD_UNINT, deadline);
         thread_block(THREAD_CONTINUE_NULL);
         __atomic_store_n(&gDcvsIdleSleep, 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gRecoverQuiesced, __ATOMIC_ACQUIRE)) {
+            IOSleep(5);
+            continue;
+        }
         const uint64_t busy = gpuDcvsBusyTicks(), t = mach_absolute_time();
         uint64_t ns = 0, sinceSubmit = 0;
         absolutetime_to_nanoseconds(t - lastT, &ns);
@@ -1310,6 +1325,228 @@ static void gpuDcvsStart() {
     if (kernel_thread_start(gpuDcvsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Adreno 840 GPU fault snapshot and warm recovery (IcelandGpuRecover.h).
+// Disabled by default (iceland-gpurecover=0). Opt-in via boot-arg:
+//   iceland-gpurecover=1  log A8XX/GMU/SMMU register snapshot on hang (no reset)
+//   iceland-gpurecover=2  log snapshot + warm SQE/RBBM reset + hw_init + ring/CP restart + secure + post
+//   iceland-gpurecover=3  same as 2 (GMU restart fallback awaits IFPC slumber support)
+static igr_state gRecover;
+static igr_dump gRecoverDump;
+static NativeAdrenoRing *gRecoverRing;
+enum : uint32_t {
+    A840_RBBM_SW_RESET_CMD = 0x00073,
+    A840_GBIF_HALT_ACK = 0x03c46
+};
+
+static unsigned recoverWantedMode() {
+    unsigned mode = 0;
+    if (!PE_parse_boot_argn("iceland-gpurecover", &mode, sizeof mode)) return IGR_RECOVER_OFF;
+    if (mode > IGR_RECOVER_GMU) return IGR_RECOVER_OFF;
+    return mode;
+}
+
+static bool coreCpInitAgain() {
+    uint32_t words[10] = {};
+    if (AdrenoPM4Type7(0x17, 1, &words[0]) != AdrenoPM4Success ||       // CP_THREAD_CONTROL
+        AdrenoPM4Type7(0x48, 7, &words[2]) != AdrenoPM4Success)         // CP_ME_INIT
+        return false;
+    words[1] = 1u << 27;                                               // disable concurrent binning
+    words[3] = NativeAdrenoCpInit::meInitMask();
+    words[4] = 0x00000003;
+    words[5] = 0x20000000;
+    words[6] = 0x00000002;
+    words[7] = uint32_t(gM8.buf[3].iova);
+    words[8] = uint32_t(gM8.buf[3].iova >> 32);
+    words[9] = 1u << 31;
+    if (gRing.submitUnfenced(words, 10)) return false;
+    return gRing.idle(&gClock, 200000) == kIOReturnSuccess;
+}
+
+static bool coreSecureAgain() {
+    uint32_t words[2] = {};
+    if (!gM9.ran || gM9.stage != 9) return true;
+    if (AdrenoPM4Type7(kPm4SetSecureMode, 1, &words[0]) != AdrenoPM4Success) return false;
+    if (gRing.submitUnfenced(words, 2)) return false;
+    return gRing.idle(&gClock, 200000) == kIOReturnSuccess;
+}
+
+static void corePostAgain() {
+    pipeWr(A840_PIPE_BR, A840_RB_GC_GMEM_PROTECT, A840_GMEM_PROTECT);
+    aperture(A840_PIPE_NONE);
+    gwr(nullptr, IGM_WIN_GMU, IGM_GMU(0x23b09u), 0u);
+    gwr(nullptr, IGM_WIN_GMU, IGM_GMU(0x23b0au), 0x110111u);
+    gwr(nullptr, IGM_WIN_GMU, IGM_GMU(0x23b0bu), 0x55555u);
+    gpuWr(0x0009au, 1u);
+    gpuWr(0x0009bu, 1u);
+    gpuWr(0x0009cu, 1u);
+    for (unsigned p = 0; p < 1000u; ++p) {
+        if (gpuRd(0x0009fu) & 1u) { gpuWr(0x0009au, 0u); break; }
+        IODelay(1);
+    }
+    gpuWr(A840_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+    gIrqMaskActive = ICELAND_A8XX_INT_MASK;
+    gIrqConsecSame = 0;
+    gIrqLastStatus = 0;
+    gpuWr(A840_RBBM_INT_0_MASK, gIrqMaskActive);
+}
+
+static int recoverQuiesce(void *, int on) {
+    if (on == 2) {
+        // GPU lost: let DCVS resume thermal monitoring while keeping GPU IRQs masked.
+        __atomic_store_n(&gRecoverQuiesced, 0u, __ATOMIC_RELEASE);
+        thread_wakeup(event_t(&gDcvsWait));
+        return 0;
+    }
+    if (on) {
+        __atomic_store_n(&gRecoverQuiesced, 1u, __ATOMIC_SEQ_CST);
+        for (unsigned w = 0; w < 100u && __atomic_load_n(&gRecoverInHfi, __ATOMIC_SEQ_CST); ++w) IODelay(100);
+        if (__atomic_load_n(&gRecoverInHfi, __ATOMIC_SEQ_CST)) return 1;
+        gIrqMaskActive = 0;
+        gwr(nullptr, IGM_WIN_GPU, A840_RBBM_INT_0_MASK * 4, 0);
+    } else {
+        gIrqMaskActive = ICELAND_A8XX_INT_MASK;
+        gwr(nullptr, IGM_WIN_GPU, A840_RBBM_INT_0_MASK * 4, gIrqMaskActive);
+        __atomic_store_n(&gRecoverQuiesced, 0u, __ATOMIC_RELEASE);
+        thread_wakeup(event_t(&gDcvsWait));
+    }
+    return 0;
+}
+
+static int recoverGxHold(void *) {
+    uint32_t pwr = 0;
+    if (grd(nullptr, IGM_WIN_GMU, IGM_GMU(IGM_PWR_CLK_STATUS), &pwr)) return 1;
+    return (pwr & 3u) ? 1 : 0;
+}
+
+static int recoverHalt(void *) {
+    uint32_t ack = 0;
+    unsigned poll;
+    gpuWr(A840_CP_SQE_CNTL, 3);
+    gpuWr(A840_RBBM_GBIF_HALT, 1);
+    for (poll = 0; poll < 1000 && !(ack & 1u); ++poll) { ack = gpuRd(A840_RBBM_GBIF_HALT_ACK); if (!(ack & 1u)) IODelay(10); }
+    if (!(ack & 1u)) return 1;
+    ack = 0;
+    gpuWr(A840_GBIF_HALT, 1u);
+    for (poll = 0; poll < 1000 && !(ack & 1u); ++poll) { ack = gpuRd(A840_GBIF_HALT_ACK); if (!(ack & 1u)) IODelay(10); }
+    if (!(ack & 1u)) return 2;
+    ack = 0;
+    gpuWr(A840_GBIF_HALT, 2u);
+    for (poll = 0; poll < 1000 && !(ack & 2u); ++poll) { ack = gpuRd(A840_GBIF_HALT_ACK); if (!(ack & 2u)) IODelay(10); }
+    if (!(ack & 2u)) return 3;
+    gpuWr(A840_GBIF_HALT, 0);
+    return 0;
+}
+
+static int recoverSwReset(void *) {
+    gpuWr(A840_RBBM_SW_RESET_CMD, 1);
+    (void)gpuRd(A840_RBBM_SW_RESET_CMD);
+    IODelay(110);
+    gpuWr(A840_RBBM_SW_RESET_CMD, 0);
+    (void)gpuRd(A840_RBBM_SW_RESET_CMD);
+    IODelay(1);
+    return 0;
+}
+
+static int recoverHwInit(void *) {
+    mode7();
+    gpuWr64(A840_CP_SQE_INSTR_BASE, gM8.buf[0].iova);
+    gpuWr64(A840_CP_AQE_INSTR_BASE_0, gM8.buf[11].iova);
+    gpuWr64(A840_CP_RB_RPTR_ADDR_BV, gM8.buf[2].iova + 8);
+    return gM7.io_errors ? 1 : 0;
+}
+
+static int recoverRingRestart(void *, uint32_t completed) {
+    NativeAdrenoRing *ring = gRecoverRing ? gRecoverRing : &gRing;
+    return ring->restart(completed) ? 1 : 0;
+}
+
+static int recoverCpInit(void *) {
+    gpuWr(A840_CP_SQE_CNTL, 1);
+    IOSleep(20);
+    return coreCpInitAgain() ? 0 : 1;
+}
+
+static int recoverSecure(void *) { return coreSecureAgain() ? 0 : 1; }
+static int recoverPost(void *) { corePostAgain(); return 0; }
+
+// gmu_restart is left null until IFPC/slumber power-down helpers are ported to UniXNU-iceland.
+static const igr_ops gRecoverOps{
+    nullptr, recoverQuiesce, recoverGxHold, recoverHalt, recoverSwReset,
+    recoverHwInit, recoverRingRestart, recoverCpInit, recoverSecure, recoverPost, nullptr
+};
+
+static int recoverGpuRd(void *, uint32_t dword, uint32_t *out) { return grd(nullptr, IGM_WIN_GPU, dword * 4, out); }
+static int recoverGmuRd(void *, uint32_t dword, uint32_t *out) { return grd(nullptr, IGM_WIN_GMU, IGM_GMU(dword), out); }
+static int recoverSmmuRd(void *, uint32_t offset, uint32_t *out) {
+    if (!gSmmu.va) return -1;
+    *out = *reinterpret_cast<volatile uint32_t *>(gSmmu.va + offset);
+    return 0;
+}
+static int recoverSmmuCtxRd(void *, unsigned bank, uint32_t offset, uint32_t *out) {
+    const size_t base = gSmmu.va ? bank0() : 0;
+    if (!base) return -1;
+    *out = *reinterpret_cast<volatile uint32_t *>(gSmmu.va + base + bank * 0x1000 + offset);
+    return 0;
+}
+static void recoverPipe(void *, unsigned pipe) { aperture(pipe); }
+static uint32_t recoverFenceWord(void *, unsigned which) {
+    if (!gGpuCpu[2]) return 0;
+    return which == 0 ? gGpuCpu[2][1] : which == 1 ? gGpuCpu[2][3] : gRing.lastSubmitted();
+}
+
+static const igr_io gRecoverIo{
+    nullptr, recoverGpuRd, recoverGmuRd, recoverSmmuRd, recoverSmmuCtxRd, recoverPipe, recoverFenceWord
+};
+
+static void recoverLogDump(const igr_dump *d, uint32_t completed) {
+    IOLog("iceland-gpu recover: hang #%u fence=%u/%u completed=%u gx=%d rbbm=0x%08x/%08x gfx=0x%08x misc=0x%08x int0=0x%08x\n",
+          gRecover.attempts + 1u, d->fence_word, d->submitted, completed, d->gx_on,
+          d->rbbm_status, d->rbbm_status1, d->rbbm_gfx_status, d->rbbm_misc, d->rbbm_int0);
+    IOLog("iceland-gpu recover: cp g=0x%08x p=0x%08x fault=0x%08x prot=0x%08x sqe=0x%08x cntl=0x%x rw=%x/%x ib1=0x%08x%08x+%u ib2=0x%08x%08x+%u\n",
+          d->cp_global, d->cp_pipe, d->cp_hw_fault, d->cp_protect, d->cp_sqe_status, d->cp_sqe_cntl,
+          d->rptr, d->wptr, d->ib1_hi, d->ib1_lo, d->ib1_size, d->ib2_hi, d->ib2_lo, d->ib2_size);
+    IOLog("iceland-gpu recover: gmu pwr=0x%08x rpmh=0x%08x fw=0x%08x hfi=0x%08x ao=0x%08x busy=0x%08x/%08x fence=0x%x/0x%x tick=%u..%u\n",
+          d->gmu_pwr_clk, d->gmu_rpmh, d->gmu_fw_init, d->gmu_hfi, d->gmu_ao_status, d->gmu_cx_busy,
+          d->gmu_cx_busy2, d->gmu_fence_ctrl, d->gmu_fence_status, d->gmu_tick0, d->gmu_tick1);
+    IOLog("iceland-gpu recover: smmu gfsr=0x%08x fsr=0x%08x far=0x%08x%08x fsynr=0x%08x gmu-fsr=0x%08x\n",
+          d->smmu_gfsr, d->smmu_fsr, d->smmu_far_hi, d->smmu_far_lo, d->smmu_fsynr0, d->smmu_gmu_fsr);
+}
+
+static IOReturn icelandGpuRestartHook(void *, NativeAdrenoRing *ring, uint32_t completed) {
+    const uint64_t now = vmClockNow();
+    uint32_t pwr = 0;
+    gRecoverRing = ring;
+    gRecoverDump.gx_on = !grd(nullptr, IGM_WIN_GMU, IGM_GMU(IGM_PWR_CLK_STATUS), &pwr) && !(pwr & 3u);
+    igr_collect(&gRecoverIo, &gRecoverDump, gRecoverDump.gx_on);
+    recoverLogDump(&gRecoverDump, completed);
+    if (igr_stalled_not_hung(&gRecoverDump))
+        IOLog("iceland-gpu recover: RBBM_MISC_STATUS reports CP stall, not hang; proceeding after repeated checks\n");
+    if (gRecover.mode < IGR_RECOVER_WARM || !igr_allowed(&gRecover, &igr_limits_default, now)) {
+        IOLog("iceland-gpu recover: no restart (mode=%u attempts=%u refused=%u given-up=%d)\n",
+              gRecover.mode, gRecover.attempts, gRecover.refused, gRecover.given_up);
+        return kIOReturnNotReady;
+    }
+    const unsigned step = igr_restart(&gRecoverOps, &gRecover, completed, now);
+    IOLog("iceland-gpu recover: restart %s (step=%u path=%u done=%u failed=%u in %llu us)\n",
+          step ? "FAILED" : "done", step, gRecover.last_path, gRecover.done, gRecover.failed,
+          (unsigned long long)(vmClockNow() - now));
+    return step ? kIOReturnDeviceError : kIOReturnSuccess;
+}
+
+static void recoverStart() {
+    gRecover.mode = recoverWantedMode();
+    if (!gRecover.mode) return;
+    if (gRecover.mode == IGR_RECOVER_GMU) {
+        IOLog("iceland-gpu recover: mode=3 requested, GMU restart fallback not yet ported; using warm reset (mode=2)\n");
+        gRecover.mode = IGR_RECOVER_WARM;
+    }
+    native_adreno_set_restart(icelandGpuRestartHook, nullptr);
+    IOLog("iceland-gpu recover: armed mode=%u (%s), max %u/min, %u/boot\n",
+          gRecover.mode, gRecover.mode == IGR_RECOVER_DUMP ? "dump only" : "warm reset",
+          igr_limits_default.per_minute, igr_limits_default.per_boot);
+}
+
 extern "C" {
 vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 void ml_io_unmap(vm_offset_t addr, vm_size_t size);
@@ -1534,7 +1771,10 @@ void run10(unsigned mode) {
     const size_t b = gSmmu.va ? bank0() : 0;
     m.fsr = smmuRd(b ? b + 0x58 : 0);
     m.gfsr = gSmmu.va ? smmuRd(0x48) : 0xdead;
-    if (mode == 11 && m.step >= 8) gpuDcvsStart();
+    if (mode == 11 && m.step >= 8) {
+        gpuDcvsStart();
+        recoverStart();
+    }
 }
 
 void publishMetal() {

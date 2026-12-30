@@ -305,6 +305,148 @@ def main():
         a840_dir / 'NativeAdrenoRing.cpp',
         a840_dir / 'IcelandGpuPower.cpp',
     ]
+    # Stage patched copies of NativeAdrenoSubmit.cpp / NativeAdrenoPublish.cpp without mutating upstream drivers/Adreno740.
+    # Both iceland-gpuhang-mode=2 (IcelandGpuHang.h) and lost-fence reporting default OFF unless opted in via boot-arg.
+    patched_dir = objs_dir / 'patched'
+    patched_dir.mkdir(parents=True, exist_ok=True)
+
+    publish = (adreno_dir / 'NativeAdrenoPublish.cpp').read_text()
+    publish_edits = (
+        ('    if(type!=NativeAdrenoPluginOpenType) {\n        connection->release();\n',
+         '    if(type!=NativeAdrenoPluginOpenType) {\n'
+         '        if(attach_state==1) {connection->stop(provider);connection->detach(provider);}\n'
+         '        connection->release();\n'),
+        ('    if(refusal) {\n        connection->release();\n',
+         '    if(refusal) {\n'
+         '        if(attach_state==1) {connection->stop(provider);connection->detach(provider);}\n'
+         '        connection->release();\n'),
+        ('    if(poisoned)flags|=NativeAdrenoStatusPoisoned;\n',
+         '    if(poisoned || iceland_gpu_hang_ask(g.clock.now_us?g.clock.now_us(g.clock.cookie):0))flags|=NativeAdrenoStatusPoisoned;\n'),
+        ('static void publishSharedStatus()\n',
+         'extern "C" {bool iceland_gpu_hang_ask(uint64_t now_us);unsigned iceland_gpu_hang_tries(void);}\n'
+         'static bool icelandClosePause() {IOLockUnlock(g.lock);IOSleep(10);IOLockLock(g.lock);waitRetireIdleLocked();return true;}\n'
+         'static void publishSharedStatus()\n'),
+        ('        status=core_->releaseAll(&g.clock,2000000);\n',
+         '        unsigned tries=iceland_gpu_hang_tries();\n'
+         '        do status=core_->releaseAll(&g.clock,tries>1?500000:2000000);\n'
+         '        while(status==kIOReturnTimeout && --tries && icelandClosePause() && live_);\n'),
+        ('        if(!status && space_)status=g.submit->forgetVm(space_->vm(),&g.clock,2000000);\n',
+         '        if(!status && space_)do status=g.submit->forgetVm(space_->vm(),&g.clock,tries>1?500000:2000000);\n'
+         '        while(status==kIOReturnTimeout && --tries && icelandClosePause() && live_ && space_);\n'),
+    )
+    for old_text, new_text in publish_edits:
+        require(publish.count(old_text) == 1, f'NativeAdrenoPublish.cpp anchor changed: {old_text!r}')
+        publish = publish.replace(old_text, new_text)
+    patched_publish = patched_dir / 'NativeAdrenoPublish.cpp'
+    patched_publish.write_text(publish)
+
+    submit = (adreno_dir / 'NativeAdrenoSubmit.cpp').read_text()
+    submit_edits = (
+        ('extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n',
+         'extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n'
+         '/* iceland: fences discarded by GPU warm recovery; wait() returns kIOReturnAborted for them. */\n'
+         '#include "IcelandGpuHang.h"\n'
+         'static uint32_t iceland_lost_fences[256];\n'
+         'static unsigned iceland_lost_next,iceland_lost_count;\n'
+         'static igh_state iceland_hang;\n'
+         'static uint64_t iceland_hang_ask_until;\n'
+         'static unsigned iceland_hang_lines;\n'
+         'static unsigned icelandHangMode()\n'
+         '{\n'
+         '    static unsigned mode=~0u;\n'
+         '    if(mode==~0u) {\n'
+         '        unsigned value=0;\n'
+         '        const unsigned chosen=PE_parse_boot_argn("iceland-gpuhang-mode",&value,sizeof value) && value==IGH_MODE_BUSY?IGH_MODE_BUSY:IGH_MODE_OLD;\n'
+         '        unsigned seconds=IGH_WORKING_US/1000000u;\n'
+         '        if(PE_parse_boot_argn("iceland-gpuhang-long",&seconds,sizeof seconds) && (seconds<1u || seconds>600u))seconds=IGH_WORKING_US/1000000u;\n'
+         '        iceland_hang.working_us=uint64_t(seconds)*1000000u;\n'
+         '        mode=chosen;\n'
+         '        if(mode==IGH_MODE_BUSY)IOLog("iceland-gpu hang: busy-register rule enabled (%us working cap, 0.5s idle)\\n",seconds);\n'
+         '    }\n'
+         '    return mode;\n'
+         '}\n'
+         'extern "C" unsigned iceland_gpu_hang_tries(void) {return icelandHangMode()==IGH_MODE_BUSY?unsigned(igh_working_us(&iceland_hang)/500000u)+4u:1u;}\n'
+         'extern "C" bool iceland_gpu_hang_ask(uint64_t now_us) {return iceland_hang_ask_until && now_us<iceland_hang_ask_until;}\n'
+         'static void icelandHangFinished()\n'
+         '{\n'
+         '    if(!iceland_hang.armed || !iceland_hang.old_rule || iceland_hang_lines>=64)return;\n'
+         '    ++iceland_hang_lines;\n'
+         '    IOLog("iceland-gpu hang: fence %u finished after %u ms (%u/%u looks busy, status=0x%08x); old rule would have reset\\n",\n'
+         '          iceland_hang.fence+1u,unsigned((iceland_hang.now_us-iceland_hang.armed_us)/1000u),iceland_hang.working,\n'
+         '          iceland_hang.looks,iceland_hang.status);\n'
+         '}\n'
+         'static bool icelandHangJudge(NativeAdrenoRing *ring,uint32_t fence,uint32_t last,uint64_t now)\n'
+         '{\n'
+         '    uint32_t cp[IGH_CP_WORDS]={},words[NativeAdrenoRingStallWords]={};\n'
+         '    if(iceland_hang.armed && fence!=iceland_hang.fence)icelandHangFinished();\n'
+         '    if(fence>=last) {igh_rest(&iceland_hang);return false;}\n'
+         '    const bool read=!ring->progressState(cp) && !ring->bvProgressState(cp+6) && !ring->stallState(words);\n'
+         '    if(!read)for(uint32_t &word:cp)word=0;\n'
+         '    const igh_verdict verdict=igh_look(&iceland_hang,now,fence,cp,read?words[0]:0);\n'
+         '    if(verdict==IGH_GO_ON)return false;\n'
+         '    IOLog("iceland-gpu hang: fence %u hung (%s, %u ms, %u/%u busy, %u moves, status=0x%08x)\\n",\n'
+         '          fence+1u,verdict==IGH_HUNG_IDLE?"idle":"working-cap",\n'
+         '          unsigned((iceland_hang.now_us-iceland_hang.armed_us)/1000u),iceland_hang.working,iceland_hang.looks,iceland_hang.retries,iceland_hang.status);\n'
+         '    igh_rest(&iceland_hang);\n'
+         '    return true;\n'
+         '}\n'
+         'static bool icelandFenceLost(uint32_t fence)\n'
+         '{\n'
+         '    for(unsigned i=0;i<iceland_lost_count;++i)if(iceland_lost_fences[i]==fence)return true;\n'
+         '    return false;\n'
+         '}\n'
+         'static void icelandNoteLostFence(uint32_t fence)\n'
+         '{\n'
+         '    if(!fence || icelandFenceLost(fence))return;\n'
+         '    iceland_lost_fences[iceland_lost_next]=fence;\n'
+         '    iceland_lost_next=(iceland_lost_next+1)%(sizeof iceland_lost_fences/sizeof iceland_lost_fences[0]);\n'
+         '    if(iceland_lost_count<sizeof iceland_lost_fences/sizeof iceland_lost_fences[0])++iceland_lost_count;\n'
+         '}\n'),
+        ('    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
+         '    if(hasRetiringFenceAtOrBefore(fence))return kIOReturnBusy;\n',
+         '    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
+         '    if(icelandFenceLost(fence))return kIOReturnAborted;\n'
+         '    if(hasRetiringFenceAtOrBefore(fence))return kIOReturnBusy;\n'),
+        ('        vm->noteHang(vm!=vm_);out->guilty=vm;\n',
+         '        vm->noteHang(vm!=vm_);out->guilty=vm;\n'
+         '        icelandNoteLostFence(hung);\n'
+         '        if(icelandHangMode()==IGH_MODE_BUSY) {\n'
+         '            const uint64_t now=clock && clock->now_us?clock->now_us(clock->cookie):0;\n'
+         '            unsigned dropped=0;\n'
+         '            if(vm!=vm_ && !guilty->is_ws)for(auto &job:jobs_)\n'
+         '                if(job.active && !job.is_ws && job.vm==vm && (int32_t)(job.fence-hung)>0) {\n'
+         '                    icelandNoteLostFence(job.fence);job.word_count=0;++dropped;\n'
+         '                }\n'
+         '            iceland_hang_ask_until=now?now+IGH_ASK_US:~0ull;\n'
+         '            IOLog("iceland-gpu hang: dropped fence %u and %u queued job(s) of guilty VM\\n",hung,dropped);\n'
+         '        }\n'),
+        ('    if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}\n'
+         '    if(fence>=last || madeProgress())return kIOReturnSuccess;\n',
+         '    if(icelandHangMode()==IGH_MODE_BUSY) {\n'
+         '        hang_fence_=fence;\n'
+         '        if(!icelandHangJudge(ring(0),fence,last,clock_now_?clock_now_(clock_cookie_):0))return kIOReturnSuccess;\n'
+         '    } else {\n'
+         '    if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}\n'
+         '    if(fence>=last || madeProgress())return kIOReturnSuccess;\n'
+         '    }\n'),
+        ('        const Job *const owner=find(next);\n'
+         '        native_adreno_stall_kick[20]=moved;native_adreno_stall_kick[21]=0;\n',
+         '        if(!moved && icelandHangMode()==IGH_MODE_BUSY) {\n'
+         '            uint32_t words[NativeAdrenoRingStallWords]={};\n'
+         '            if(!stalled->stallState(words) && (words[0]&IGH_STATUS_WORKING))moved=16;\n'
+         '        }\n'
+         '        const Job *const owner=find(next);\n'
+         '        native_adreno_stall_kick[20]=moved;native_adreno_stall_kick[21]=0;\n'),
+    )
+    for old_text, new_text in submit_edits:
+        require(submit.count(old_text) == 1, f'NativeAdrenoSubmit.cpp anchor changed: {old_text!r}')
+        submit = submit.replace(old_text, new_text)
+    patched_submit = patched_dir / 'NativeAdrenoSubmit.cpp'
+    patched_submit.write_text(submit)
+
+    cpp_sources = [patched_submit if src.name == 'NativeAdrenoSubmit.cpp'
+                   else patched_publish if src.name == 'NativeAdrenoPublish.cpp'
+                   else src for src in cpp_sources]
     for src in cpp_sources:
         dst = objs_dir / (src.stem + '.o')
         extra = ('-include', str(a840_dir / 'NativeAdrenoGpuContext.h')) if src.name == 'NativeAdrenoPublish.cpp' else ()
