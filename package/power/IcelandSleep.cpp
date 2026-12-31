@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include "../pogo/PogoWake.h"
 #include "IcelandLid.h"
+#include "IcelandSleepDiag.h"
 
 // Exact ArmCpuSleep.h layout (verified against drivers/ArmCpu/ArmCpuSleep.h).
 struct armcpu_sleep_board {
@@ -83,6 +84,8 @@ bool iceland_sleep_is_dark_charge(void);
 bool iceland_sleep_try_enter_dark_charge(void);
 void iceland_sleep_exit_dark_charge(const char *reason);
 void iceland_sleep_supervooc_tick(bool wantStandbyCharge);
+void iceland_sleep_diag_set_blocker(uint32_t bit, bool active);
+size_t iceland_sleep_diag_snapshot(char *buf, size_t cap);
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_sleep_probe(void);
 volatile int32_t iceland_sleep_stats[8];
@@ -114,6 +117,18 @@ volatile int gWakeSource = WakeNone;
 volatile uint32_t gDarkChargeStandby = 0;
 uint64_t gDarkChargeIdleSinceMs = 0;
 uint64_t gLastVetoLogMs = 0;
+IcelandSleepDiagState gSleepDiag = { kSleepBlockNotReady, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0, 0u, 0ULL, 0ULL };
+
+void publishSleepDiag(IOPMrootDomain *root) {
+    if (!root) root = IOService::getPMRootDomain();
+    if (!root) return;
+    char why[192];
+    char summary[320];
+    iceland_sleep_diag_format_why(gSleepDiag.blockers, why, sizeof(why));
+    iceland_sleep_diag_format_summary(&gSleepDiag, summary, sizeof(summary));
+    root->setProperty("OPDSleepWhy", why);
+    root->setProperty("OPDSleepDiag", summary);
+}
 
 uint64_t sleepNowMs() {
     uint64_t ns = 0;
@@ -244,13 +259,20 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
     switch (message) {
     case kIOMessageCanSystemSleep: {
         if (iceland_supervooc_want_standby_charge && iceland_supervooc_want_standby_charge()) {
+            iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockSuperVooc, true);
+            gSleepDiag.veto_count++;
+            publishSleepDiag(root);
             const uint64_t now = sleepNowMs();
             if (gLastVetoLogMs == 0 || (now - gLastVetoLogMs) >= 60000ULL) {
                 gLastVetoLogMs = now;
-                iceland_power_log("[sleep] deferring idle system sleep while SuperVOOC fast-charging (<90%%)\n");
+                char diag[320];
+                iceland_sleep_diag_format_summary(&gSleepDiag, diag, sizeof(diag));
+                iceland_power_log("[sleep] deferring idle system sleep while SuperVOOC fast-charging (<90%%) | %s\n",
+                                  diag);
             }
             return kIOReturnBusy;
         }
+        iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockSuperVooc, false);
         break;
     }
     case kIOMessageSystemWillSleep: {
@@ -258,7 +280,12 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         beginLidSuspend(root);
         if (iceland_pogo_power_sleep) iceland_pogo_power_sleep(true);
         iceland_sleep_stats[6] = iceland_sleep_stats[6] + 1;
+        gSleepDiag.sleep_entries++;
         const bool pwrArmed = iceland_buttons_irq_ready && iceland_buttons_irq_ready();
+        iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockLidPending, true);
+        iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockPowerIrq, !pwrArmed);
+        iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockDarkCharge, false);
+        publishSleepDiag(root);
         iceland_power_log("[sleep] entering system sleep (power_irq=%s tlmm_mask=%u)\n",
                           pwrArmed ? "yes" : "NO", gTlmmPass ? 1u : 0u);
         // Set gSystemAsleep=1 before clearing dark-charge clamshell flag so panel stays dark with zero flash.
@@ -286,10 +313,16 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
     case kIOMessageSystemWillNotSleep:
         if (!__atomic_load_n(&lidSuspending,__ATOMIC_ACQUIRE)) break;
         gWakeSource = WakeNone;
+        gSleepDiag.will_not_sleep++;
+        iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockLidPending, false);
+        publishSleepDiag(root);
         [[fallthrough]];
     case kIOMessageSystemHasPoweredOn: {
         processBoardResume(root);
         iceland_sleep_stats[7] = iceland_sleep_stats[7] + 1;
+        gSleepDiag.wakes++;
+        iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockLidPending, false);
+        iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockDarkCharge, false);
         __atomic_store_n(&gDarkChargeStandby, 0u, __ATOMIC_RELEASE);
         gDarkChargeIdleSinceMs = 0;
         if (iceland_backlight_clamshell_dark) iceland_backlight_clamshell_dark(false);
@@ -300,13 +333,28 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         if (iceland_buttons_get_stats) iceland_buttons_get_stats(&btnIrqs, &btnForeign, &btnSpurious);
         if (&armcpu_sleep_stats) {
             const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
+            const uint64_t asleepMs = ticksToMs(st.asleep_ticks);
+            gSleepDiag.cpu_off_failures = st.cpu_off_failures;
+            gSleepDiag.spurious_wakes = st.spurious;
+            gSleepDiag.last_wake_reason = st.last_reason;
+            gSleepDiag.last_wake_source = gWakeSource;
+            gSleepDiag.last_wake_intid = st.last_intid;
+            gSleepDiag.last_asleep_ms = asleepMs;
+            gSleepDiag.total_asleep_ms += asleepMs;
+            iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockCpuOffFail, st.cpu_off_failures > 0u);
+            iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockSpurious, st.last_reason == 3u);
+            publishSleepDiag(root);
+            char diag[320];
+            iceland_sleep_diag_format_summary(&gSleepDiag, diag, sizeof(diag));
             iceland_power_log("[sleep] woke by %s (reason=%u intid=%u) after %llu ms; "
                               "sleeps=%u spurious=%u masked=%u ticks=%u unarmed=%u cpu_off_fail=%u phase=%u "
-                              "btn_irq=(%u,%u,%u)\n",
+                              "btn_irq=(%u,%u,%u)\n[sleep] diag: %s\n",
                               reasonName(st.last_reason, gWakeSource), st.last_reason, st.last_intid,
-                              (unsigned long long)ticksToMs(st.asleep_ticks), st.entries, st.spurious,
+                              (unsigned long long)asleepMs, st.entries, st.spurious,
                               st.masked, st.ticks, st.unarmed, st.cpu_off_failures, st.phase,
-                              btnIrqs, btnForeign, btnSpurious);
+                              btnIrqs, btnForeign, btnSpurious, diag);
+        } else {
+            publishSleepDiag(root);
         }
         if (root && gWakeSource==WakePower) {
             root->requestUserActive(root,"iceland power key");
@@ -399,9 +447,17 @@ void sleepInitThread(void *, wait_result_t) {
     }
 
     iceland_sleep_stats[0] = 2;
-    iceland_power_log("[sleep] READY: wake_intid=%u tlmm_mask=%u power_irq=%s\n",
+    gSleepDiag.ready_state = 1u;
+    const bool pwrReady = iceland_buttons_irq_ready && iceland_buttons_irq_ready();
+    iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockNotReady, false);
+    iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockTlmmOff, !gTlmmPass);
+    iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockPowerIrq, !pwrReady);
+    publishSleepDiag(IOService::getPMRootDomain());
+    char diag[320];
+    iceland_sleep_diag_format_summary(&gSleepDiag, diag, sizeof(diag));
+    iceland_power_log("[sleep] READY: wake_intid=%u tlmm_mask=%u power_irq=%s | %s\n",
                       kPowerIntid, gTlmmPass ? 1u : 0u,
-                      (iceland_buttons_irq_ready && iceland_buttons_irq_ready()) ? "ready" : "pending");
+                      pwrReady ? "ready" : "pending", diag);
     if (pogoWake) lidWorker();
     thread_terminate(current_thread());
 }
@@ -415,12 +471,23 @@ extern "C" bool iceland_sleep_is_dark_charge(void) {
     return __atomic_load_n(&gDarkChargeStandby, __ATOMIC_ACQUIRE) != 0u;
 }
 
+extern "C" void iceland_sleep_diag_set_blocker(uint32_t bit, bool active) {
+    iceland_sleep_diag_set_bit(&gSleepDiag.blockers, bit, active);
+    publishSleepDiag(IOService::getPMRootDomain());
+}
+
+extern "C" size_t iceland_sleep_diag_snapshot(char *buf, size_t cap) {
+    return iceland_sleep_diag_format_summary(&gSleepDiag, buf, cap);
+}
+
 extern "C" bool iceland_sleep_try_enter_dark_charge(void) {
     if (!iceland_supervooc_want_standby_charge || !iceland_supervooc_want_standby_charge()) {
         return false;
     }
     __atomic_store_n(&gDarkChargeStandby, 1u, __ATOMIC_RELEASE);
     gDarkChargeIdleSinceMs = 0;
+    iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockDarkCharge, true);
+    publishSleepDiag(IOService::getPMRootDomain());
     if (iceland_backlight_clamshell_dark) iceland_backlight_clamshell_dark(true);
     if (iceland_touch_sleep) iceland_touch_sleep(true);
     iceland_power_log("[sleep] SuperVOOC active -> screen-off fast-charge standby (67W CP kept alive)\n");
@@ -432,6 +499,8 @@ extern "C" void iceland_sleep_exit_dark_charge(const char *reason) {
         return;
     }
     gDarkChargeIdleSinceMs = 0;
+    iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockDarkCharge, false);
+    publishSleepDiag(IOService::getPMRootDomain());
     if (iceland_backlight_clamshell_dark) iceland_backlight_clamshell_dark(false);
     if (iceland_touch_sleep) iceland_touch_sleep(false);
     if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
@@ -459,6 +528,8 @@ extern "C" void iceland_sleep_supervooc_tick(bool wantStandbyCharge) {
     }
     if (__atomic_exchange_n(&gDarkChargeStandby, 0u, __ATOMIC_ACQ_REL) != 0u) {
         gDarkChargeIdleSinceMs = 0;
+        iceland_sleep_diag_set_bit(&gSleepDiag.blockers, kSleepBlockDarkCharge, false);
+        publishSleepDiag(IOService::getPMRootDomain());
         iceland_power_log("[sleep] SuperVOOC standby finished/unplugged -> entering deep sleep\n");
         if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
             // Keep gClamshellDark=1 across the brief handoff; kIOMessageSystemWillSleep sets gSystemAsleep=1
